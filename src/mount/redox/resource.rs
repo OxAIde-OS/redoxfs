@@ -150,7 +150,7 @@ pub trait Resource<D: Disk> {
 
     fn sync(&mut self, fmaps: &mut Fmaps, tx: &mut Transaction<D>) -> Result<()>;
 
-    fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()>;
+    fn truncate(&mut self, fmaps: &mut Fmaps, len: u64, tx: &mut Transaction<D>) -> Result<()>;
 
     fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()>;
 
@@ -266,7 +266,7 @@ impl<D: Disk> Resource<D> for DirResource {
         Err(Error::new(EBADF))
     }
 
-    fn truncate(&mut self, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {
+    fn truncate(&mut self, _fmaps: &mut Fmaps, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {
         Err(Error::new(EBADF))
     }
 
@@ -652,14 +652,20 @@ impl<D: Disk> Resource<D> for FileResource {
         for (range, v_opt) in affected_fmaps {
             //dbg!(&range);
             let range_size = range.end - range.start;
-            if let Some(mut fmap) = v_opt {
+            // A cached range that nobody maps (rc == 0) is only reusable when the file has not
+            // been written/truncated/recreated since it was read (SP3 #6: a stale cache served
+            // old bytes to the loader and, through read(), to cp).
+            let reusable = match &v_opt {
+                Some(fmap) => fmap.rc > 0 || fmap.version == fmap_info.version,
+                None => false,
+            };
+            if let (true, Some(mut fmap)) = (reusable, v_opt) {
                 fmap.rc += 1;
                 fmap.flags |= flags;
-                fmap.version = fmap_info.version;
                 //FIXME: Use result?
                 let _ = fmap_info.ranges.insert(range.start, range_size, fmap);
             } else {
-                let map = unsafe {
+                let mut map = unsafe {
                     Fmap::new(
                         self.node_ptr,
                         flags,
@@ -669,6 +675,7 @@ impl<D: Disk> Resource<D> for FileResource {
                         tx,
                     )?
                 };
+                map.version = fmap_info.version;
                 //FIXME: Use result?
                 //TODO: Save aligned size for unmap
                 let _ = fmap_info.ranges.insert(range.start, range_size, map);
@@ -769,9 +776,12 @@ impl<D: Disk> Resource<D> for FileResource {
         Ok(())
     }
 
-    fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()> {
+    fn truncate(&mut self, fmaps: &mut Fmaps, len: u64, tx: &mut Transaction<D>) -> Result<()> {
         if self.flags & O_ACCMODE == O_RDWR || self.flags & O_ACCMODE == O_WRONLY {
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+                fmap_info.version += 1;
+            }
             tx.truncate_node(self.node_ptr, len, mtime.as_secs(), mtime.subsec_nanos())?;
             Ok(())
         } else {

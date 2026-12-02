@@ -345,6 +345,9 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                             return Err(Error::new(EACCES));
                         }
 
+                        if let Some(fmap_info) = self.fmap.get_mut(&node_ptr.id()) {
+                            fmap_info.version += 1;
+                        }
                         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
                         self.fs.tx(|tx| {
                             tx.truncate_node(node_ptr, 0, mtime.as_secs(), mtime.subsec_nanos())
@@ -434,6 +437,9 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
             if !fmap_info.in_use() {
                 // Notify filesystem of open
                 self.fs.tx(|tx| tx.on_open_node(node_ptr))?;
+                // Nobody uses this node: cached pages from an earlier life of this node id (the file
+                // was deleted and the id reused, or it was changed behind our back) must not be reused.
+                fmap_info.version += 1;
             }
             fmap_info.open_fds += 1;
         }
@@ -1095,7 +1101,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
         // println!("Ftruncate {}, {}", id, len);
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
-        self.fs.tx(|tx| file.truncate(len, tx))
+        {
+            let fmaps = &mut self.fmap;
+            self.fs.tx(|tx| file.truncate(fmaps, len, tx))
+        }
     }
 
     fn futimens(&mut self, id: usize, times: &[TimeSpec], _ctx: &CallerCtx) -> Result<()> {
