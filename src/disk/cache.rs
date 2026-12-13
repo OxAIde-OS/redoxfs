@@ -28,9 +28,18 @@ struct Entry {
 /// after the inner write succeeded. If an inner write fails the affected blocks are dropped
 /// from the cache (disk state unknown). Only complete blocks that the inner disk actually
 /// returned are cached. Memory is allocated per block as it is used.
+struct Stats {
+    last: std::time::Instant,
+    hits: u64,
+    misses: u64,
+    miss_ns: u64,
+    writes: u64,
+}
+
 pub struct DiskCache<T> {
     inner: T,
     cache: HashMap<u64, Entry>,
+    stats: Option<Stats>,
     order: VecDeque<u64>,
     size: usize,
 }
@@ -48,6 +57,13 @@ impl<T: Disk> DiskCache<T> {
         DiskCache {
             inner,
             cache: HashMap::new(),
+            stats: std::env::var_os("REDOXFS_STATS").map(|_| Stats {
+                last: std::time::Instant::now(),
+                hits: 0,
+                misses: 0,
+                miss_ns: 0,
+                writes: 0,
+            }),
             order: VecDeque::new(),
             size: cmp::max(blocks, 1),
         }
@@ -97,6 +113,27 @@ impl<T: Disk> DiskCache<T> {
         }
     }
 
+    /// REDOXFS_STATS=1: print read hit/miss counters and the mean disk read time every 10 s
+    fn report(&mut self) {
+        if let Some(st) = self.stats.as_mut() {
+            if st.last.elapsed().as_secs() >= 10 {
+                eprintln!(
+                    "redoxfs-cache: hits {} misses {} (mean miss {} us) writes {} cached_blocks {}",
+                    st.hits,
+                    st.misses,
+                    if st.misses > 0 { st.miss_ns / st.misses / 1000 } else { 0 },
+                    st.writes,
+                    self.cache.len()
+                );
+                st.last = std::time::Instant::now();
+                st.hits = 0;
+                st.misses = 0;
+                st.miss_ns = 0;
+                st.writes = 0;
+            }
+        }
+    }
+
     fn invalidate(&mut self, block: u64, len: usize) {
         for i in 0..len.div_ceil(BS) {
             self.cache.remove(&(block + i as u64));
@@ -119,10 +156,20 @@ impl<T: Disk> Disk for DiskCache<T> {
                 e.referenced = true;
                 read += copy_memory(&e.data[..], &mut buffer[start..end]);
             }
+            if let Some(st) = self.stats.as_mut() {
+                st.hits += 1;
+            }
+            self.report();
             return Ok(read);
         }
 
+        let t0 = self.stats.as_ref().map(|_| std::time::Instant::now());
         let read = unsafe { self.inner.read_at(block, buffer).await? };
+        if let (Some(st), Some(t0)) = (self.stats.as_mut(), t0) {
+            st.misses += 1;
+            st.miss_ns += t0.elapsed().as_nanos() as u64;
+        }
+        self.report();
 
         // cache only the complete blocks the disk really returned
         for i in 0..nblocks {
@@ -136,6 +183,9 @@ impl<T: Disk> Disk for DiskCache<T> {
     }
 
     async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
+        if let Some(st) = self.stats.as_mut() {
+            st.writes += 1;
+        }
         match unsafe { self.inner.write_at(block, buffer).await } {
             Ok(written) => {
                 for i in 0..buffer.len().div_ceil(BS) {

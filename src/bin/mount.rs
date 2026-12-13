@@ -171,9 +171,16 @@ fn filesystem_by_path(
                 use redoxfs::Disk;
 
                 let disk_size = df.size().unwrap_or(0);
-                match libredox::call::dup(df.file.as_raw_fd() as usize, b"uring") {
+                // REDOXFS_NO_RING=1 forces plain file I/O (diagnostics, old-tracker#35)
+                let ring_res = if std::env::var_os("REDOXFS_NO_RING").is_some() {
+                    Err(libredox::error::Error::new(libredox::errno::ENOSYS))
+                } else {
+                    libredox::call::dup(df.file.as_raw_fd() as usize, b"uring")
+                };
+                match ring_res {
                     Ok(ring_fd) => {
                         let ring_fd = libredox::Fd::new(ring_fd);
+                        eprintln!("redoxfs: using the io ring for {path}");
                         DynDisk::DiskRing(DiskRing::from_fd(ring_fd, df, disk_size).unwrap())
                     }
 
@@ -181,6 +188,7 @@ fn filesystem_by_path(
                         log::debug!(
                             "Ring communication not supported on {path} ({err}). Falling back to standard IO."
                         );
+                        eprintln!("redoxfs: plain file I/O for {path} ({err})");
                         DynDisk::DiskFile(df)
                     }
                 }
