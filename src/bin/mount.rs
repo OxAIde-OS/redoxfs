@@ -212,7 +212,7 @@ fn filesystem_by_path(
         };
 
         let disk = DiskCache::new(disk);
-        match pollster::block_on(redoxfs::FileSystem::open(
+        match redoxfs::block_on(redoxfs::FileSystem::open(
             disk,
             password_opt.as_deref(),
             block_opt,

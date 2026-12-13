@@ -68,3 +68,19 @@ mod unmount;
 
 #[cfg(all(feature = "std", test))]
 mod tests;
+
+/// Run a future to completion on the calling thread.
+///
+/// The in-process disks never wait, so almost every future completes on the first poll: poll once
+/// with a no-op waker (no allocation, no lock, no parking) and only fall back to `pollster` (which
+/// parks the thread) if the future really returned `Pending`, e.g. the io ring waiting for a
+/// completion. On the SP3 pollster's per-request Arc/Mutex/Condvar cost ~0.16 ms per request
+/// (old-tracker#35).
+pub fn block_on<F: core::future::Future>(fut: F) -> F::Output {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+        return v;
+    }
+    pollster::block_on(core::future::poll_fn(move |cx| fut.as_mut().poll(cx)))
+}
