@@ -7,10 +7,9 @@ use crate::disk::Disk;
 
 const BS: usize = BLOCK_SIZE as usize;
 
-/// Default cache size. The SP3 (#20) reads 20-35 MB binaries plus a 25 MB Mesa driver for
-/// every app start at ~16-21 MB/s from the SD card; the former 16 MB FIFO was smaller than
-/// one binary, so a sequential read evicted itself and nothing was ever re-used.
-const DEFAULT_CACHE_MB: usize = 256;
+/// Default cache size (upstream's 16 MB). Set REDOXFS_CACHE_MB to change it: the SP3 (#20) reads
+/// 20-35 MB binaries from an SD card at ~20 MB/s and runs with 256.
+const DEFAULT_CACHE_MB: usize = 16;
 
 fn copy_memory(src: &[u8], dest: &mut [u8]) -> usize {
     let len = cmp::min(src.len(), dest.len());
