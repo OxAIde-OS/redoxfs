@@ -322,7 +322,22 @@ fn daemon(
 
     let filesystem_opt = match *disk_id {
         DiskId::Path(ref path) => filesystem_by_path(path, block_opt, true),
-        DiskId::Uuid(ref uuid) => filesystem_by_uuid(uuid, block_opt),
+        DiskId::Uuid(ref uuid) => {
+            // A root disk behind USB (xhcid + usbscsid in the initfs)
+            // appears a few seconds after the initfs drivers start: keep
+            // looking for up to 30 s instead of giving up after one scan.
+            let mut found = filesystem_by_uuid(uuid, block_opt);
+            let mut tries = 0;
+            while found.is_none() && tries < 60 {
+                if tries == 0 {
+                    log::info!("waiting for a disk with uuid {}", uuid.hyphenated());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                tries += 1;
+                found = filesystem_by_uuid(uuid, block_opt);
+            }
+            found
+        }
     };
 
     if let Some((path, filesystem)) = filesystem_opt {
