@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::collections::BTreeMap;
 use libredox::call::MmapArgs;
-use pollster::block_on;
+use crate::block_on;
 use range_tree::RangeTree;
 
 use syscall::data::{Stat, TimeSpec};

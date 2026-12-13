@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::borrow::Cow;
 use libredox::Fd;
-use pollster::block_on;
+use crate::block_on;
 use redox_path::RedoxReference;
 use redox_path::RedoxScheme;
 use redox_path::RedoxStr;
