@@ -83,7 +83,7 @@ where
     }
 
     // Cleanup on unmount
-    scheme.fs.cleanup()?;
+    crate::block_on(scheme.fs.cleanup())?;
 
     Ok(res)
 }

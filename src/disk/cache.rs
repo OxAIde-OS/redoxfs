@@ -7,10 +7,9 @@ use crate::disk::Disk;
 
 const BS: usize = BLOCK_SIZE as usize;
 
-/// Default cache size. The SP3 (#20) reads 20-35 MB binaries plus a 25 MB Mesa driver for
-/// every app start at ~16-21 MB/s from the SD card; the former 16 MB FIFO was smaller than
-/// one binary, so a sequential read evicted itself and nothing was ever re-used.
-const DEFAULT_CACHE_MB: usize = 256;
+/// Default cache size (upstream's 16 MB). Set REDOXFS_CACHE_MB to change it: the SP3 (#20) reads
+/// 20-35 MB binaries from an SD card at ~20 MB/s and runs with 256.
+const DEFAULT_CACHE_MB: usize = 16;
 
 fn copy_memory(src: &[u8], dest: &mut [u8]) -> usize {
     let len = cmp::min(src.len(), dest.len());
@@ -29,9 +28,18 @@ struct Entry {
 /// after the inner write succeeded. If an inner write fails the affected blocks are dropped
 /// from the cache (disk state unknown). Only complete blocks that the inner disk actually
 /// returned are cached. Memory is allocated per block as it is used.
+struct Stats {
+    last: std::time::Instant,
+    hits: u64,
+    misses: u64,
+    miss_ns: u64,
+    writes: u64,
+}
+
 pub struct DiskCache<T> {
     inner: T,
     cache: HashMap<u64, Entry>,
+    stats: Option<Stats>,
     order: VecDeque<u64>,
     size: usize,
 }
@@ -49,6 +57,13 @@ impl<T: Disk> DiskCache<T> {
         DiskCache {
             inner,
             cache: HashMap::new(),
+            stats: std::env::var_os("REDOXFS_STATS").map(|_| Stats {
+                last: std::time::Instant::now(),
+                hits: 0,
+                misses: 0,
+                miss_ns: 0,
+                writes: 0,
+            }),
             order: VecDeque::new(),
             size: cmp::max(blocks, 1),
         }
@@ -98,6 +113,27 @@ impl<T: Disk> DiskCache<T> {
         }
     }
 
+    /// REDOXFS_STATS=1: print read hit/miss counters and the mean disk read time every 10 s
+    fn report(&mut self) {
+        if let Some(st) = self.stats.as_mut() {
+            if st.last.elapsed().as_secs() >= 10 {
+                eprintln!(
+                    "redoxfs-cache: hits {} misses {} (mean miss {} us) writes {} cached_blocks {}",
+                    st.hits,
+                    st.misses,
+                    if st.misses > 0 { st.miss_ns / st.misses / 1000 } else { 0 },
+                    st.writes,
+                    self.cache.len()
+                );
+                st.last = std::time::Instant::now();
+                st.hits = 0;
+                st.misses = 0;
+                st.miss_ns = 0;
+                st.writes = 0;
+            }
+        }
+    }
+
     fn invalidate(&mut self, block: u64, len: usize) {
         for i in 0..len.div_ceil(BS) {
             self.cache.remove(&(block + i as u64));
@@ -106,7 +142,7 @@ impl<T: Disk> DiskCache<T> {
 }
 
 impl<T: Disk> Disk for DiskCache<T> {
-    unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         let nblocks = buffer.len().div_ceil(BS);
 
         // serve from cache only if every block is present
@@ -120,10 +156,20 @@ impl<T: Disk> Disk for DiskCache<T> {
                 e.referenced = true;
                 read += copy_memory(&e.data[..], &mut buffer[start..end]);
             }
+            if let Some(st) = self.stats.as_mut() {
+                st.hits += 1;
+            }
+            self.report();
             return Ok(read);
         }
 
-        let read = unsafe { self.inner.read_at(block, buffer)? };
+        let t0 = self.stats.as_ref().map(|_| std::time::Instant::now());
+        let read = unsafe { self.inner.read_at(block, buffer).await? };
+        if let (Some(st), Some(t0)) = (self.stats.as_mut(), t0) {
+            st.misses += 1;
+            st.miss_ns += t0.elapsed().as_nanos() as u64;
+        }
+        self.report();
 
         // cache only the complete blocks the disk really returned
         for i in 0..nblocks {
@@ -136,8 +182,11 @@ impl<T: Disk> Disk for DiskCache<T> {
         Ok(read)
     }
 
-    unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
-        match unsafe { self.inner.write_at(block, buffer) } {
+    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
+        if let Some(st) = self.stats.as_mut() {
+            st.writes += 1;
+        }
+        match unsafe { self.inner.write_at(block, buffer).await } {
             Ok(written) => {
                 for i in 0..buffer.len().div_ceil(BS) {
                     let start = i * BS;
@@ -153,8 +202,8 @@ impl<T: Disk> Disk for DiskCache<T> {
         }
     }
 
-    unsafe fn write_at_batched(&mut self, batch: &[(u64, &[u8])]) -> Result<usize> {
-        match unsafe { self.inner.write_at_batched(batch) } {
+    async unsafe fn write_at_batched(&mut self, batch: &[(u64, &[u8])]) -> Result<usize> {
+        match unsafe { self.inner.write_at_batched(batch).await } {
             Ok(written) => {
                 for (block, buffer) in batch {
                     for i in 0..buffer.len().div_ceil(BS) {
@@ -190,23 +239,23 @@ mod tests {
         let a = vec![0xAAu8; BS * 4];
         let b = vec![0xBBu8; BS * 4];
         unsafe {
-            d.write_at(0, &a).unwrap();
+            pollster::block_on(d.write_at(0, &a)).unwrap();
             let mut r = vec![0u8; BS * 4];
-            d.read_at(0, &mut r).unwrap();
+            pollster::block_on(d.read_at(0, &mut r)).unwrap();
             assert_eq!(r, a);
             // overwrite must never serve stale data
-            d.write_at(2, &b).unwrap();
+            pollster::block_on(d.write_at(2, &b)).unwrap();
             let mut r = vec![0u8; BS * 6];
-            d.read_at(0, &mut r).unwrap();
+            pollster::block_on(d.read_at(0, &mut r)).unwrap();
             assert_eq!(&r[..BS * 2], &a[..BS * 2]);
             assert_eq!(&r[BS * 2..], &b[..]);
             // working set larger than the cache: still correct, bounded
             for k in 0..32u64 {
-                d.write_at(k, &vec![k as u8; BS]).unwrap();
+                pollster::block_on(d.write_at(k, &vec![k as u8; BS])).unwrap();
             }
             for k in 0..32u64 {
                 let mut r = vec![0u8; BS];
-                d.read_at(k, &mut r).unwrap();
+                pollster::block_on(d.read_at(k, &mut r)).unwrap();
                 assert!(r.iter().all(|&x| x == k as u8));
             }
             assert!(d.cache.len() <= 8);
