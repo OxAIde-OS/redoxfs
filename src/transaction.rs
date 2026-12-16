@@ -174,7 +174,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// This rebuild can be forced by setting `force_squash` to `true`.
     fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
         let mut prev_ptr = BlockPtr::default();
-        let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
+        // Never GC (= write a new header) for a transaction that changed nothing:
+        // opening a filesystem read-only (e.g. from the bootloader, whose disk
+        // cannot write) runs a no-op transaction and must not hit the GC write
+        // at generation % ALLOC_GC_THRESHOLD == 0. The GC just happens at the
+        // next transaction that really changes something.
+        let has_changes = !self.allocator_log.is_empty()
+            || !self.deallocate.is_empty()
+            || !self.write_cache.is_empty();
+        let should_gc = has_changes
+            && self.header.generation() % ALLOC_GC_THRESHOLD == 0
             && self.header.generation() >= ALLOC_GC_THRESHOLD
             && self.allocator.free() > 0;
         if force_squash || should_gc {
