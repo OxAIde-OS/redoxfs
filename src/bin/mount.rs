@@ -517,7 +517,10 @@ fn main() {
                 None => print_err_exit("no fs uuid provided"),
             },
 
-            "--read-only" => READ_ONLY.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--read-only" => {
+                READ_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+                redoxfs::READ_ONLY_MOUNT.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
 
             disk if disk_id.is_none() => disk_id = Some(DiskId::Path(disk.to_owned())),
 

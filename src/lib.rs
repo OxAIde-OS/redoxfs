@@ -20,6 +20,8 @@ pub const VERSION: u64 = 8;
 pub const DIR_ENTRY_MAX_LENGTH: usize = 252;
 
 pub static IS_UMT: AtomicUsize = AtomicUsize::new(0);
+/// `--read-only` mount: every scheme operation that would change the filesystem fails with EROFS.
+pub static READ_ONLY_MOUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub use self::allocator::{ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, ReleaseList};
 #[cfg(feature = "std")]

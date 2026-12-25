@@ -84,6 +84,15 @@ impl<D: Disk> Handle<D> {
     }
 }
 
+/// EROFS if the mount is read-only.
+fn deny_ro() -> Result<()> {
+    if crate::READ_ONLY_MOUNT.load(Ordering::Relaxed) {
+        Err(Error::new(syscall::error::EROFS))
+    } else {
+        Ok(())
+    }
+}
+
 pub struct FileScheme<'sock, D: Disk> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
@@ -216,6 +225,9 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != O_RDONLY {
+            deny_ro()?;
+        }
         let CallerCtx { uid, gid, .. } = *ctx;
 
         // println!("Open '{}' {:X}", &path, flags);
@@ -905,6 +917,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn unlinkat(&mut self, dirfd: usize, path: &str, flags: usize, ctx: &CallerCtx) -> Result<()> {
+        deny_ro()?;
         let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
         let path = match Handle::get_resource_or(self.handles.get(&dirfd))? {
@@ -939,6 +952,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        deny_ro()?;
         // println!("Write {}, {:X} {}", id, buf.as_ptr() as usize, buf.len());
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.write(&mut self.fmap, buf, offset, tx))
@@ -951,11 +965,13 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn fchmod(&mut self, id: usize, mode: u16, _ctx: &CallerCtx) -> Result<()> {
+        deny_ro()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.fchmod(mode, tx))
     }
 
     fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, _ctx: &CallerCtx) -> Result<()> {
+        deny_ro()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.fchown(new_uid, new_gid, tx))
     }
@@ -1003,6 +1019,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn flink(&mut self, id: usize, url: &str, ctx: &CallerCtx) -> Result<usize> {
+        deny_ro()?;
         self.flink_internal(id, TreePtr::root(), url, 0, ctx.uid, ctx.gid)
     }
 
@@ -1014,6 +1031,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         flags: u32,
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        deny_ro()?;
         let dir_ptr = match Handle::get_resource_or(self.handles.get(&dirid))? {
             Some(res) => res.node_ptr(),
             None => TreePtr::root(),
@@ -1023,6 +1041,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn frename(&mut self, id: usize, url: &str, ctx: &CallerCtx) -> Result<usize> {
+        deny_ro()?;
         let file = Handle::get_resource(self.handles.get(&id))?;
         let old_path = file.path().to_string();
         self.frename_internal(
@@ -1045,6 +1064,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         flags: u32,
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        deny_ro()?;
         let old_dir_ptr = match Handle::get_resource_or(self.handles.get(&old_dir))? {
             Some(res) => res.node_ptr(),
             None => TreePtr::root(),
@@ -1093,12 +1113,14 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
+        deny_ro()?;
         // println!("Ftruncate {}, {}", id, len);
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.truncate(len, tx))
     }
 
     fn futimens(&mut self, id: usize, times: &[TimeSpec], _ctx: &CallerCtx) -> Result<()> {
+        deny_ro()?;
         // println!("Futimens {}, {}", id, times.len());
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.utimens(times, tx))
@@ -1122,6 +1144,9 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         flags: MapFlags,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
+        if flags.contains(MapFlags::PROT_WRITE) && flags.contains(MapFlags::MAP_SHARED) {
+            deny_ro()?;
+        }
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         let fmaps = &mut self.fmap;
 
