@@ -225,7 +225,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
-        if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != O_RDONLY {
+        if flags & (O_CREAT | O_TRUNC) != 0 || matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR) {
             deny_ro()?;
         }
         let CallerCtx { uid, gid, .. } = *ctx;
