@@ -482,27 +482,32 @@ fn main() {
         match arg.as_str() {
             "--no-daemon" | "-d" => daemonise = false,
 
-            "--uuid" if disk_id.is_none() => {
-                disk_id = Some(DiskId::Uuid(
-                    match args.next().as_deref().map(Uuid::parse_str) {
-                        Some(Ok(uuid)) => uuid,
-                        Some(Err(err)) => {
-                            print_err_exit(format!("invalid uuid '{}': {}", arg, err))
-                        }
-                        None => print_err_exit("no uuid provided"),
-                    },
-                ));
+            "--uuid" => {
+                let uuid = match args.next().as_deref().map(Uuid::parse_str) {
+                    Some(Ok(uuid)) => uuid,
+                    Some(Err(err)) => print_err_exit(format!("invalid uuid '{}': {}", arg, err)),
+                    None => print_err_exit("no uuid provided"),
+                };
+                match disk_id {
+                    // After a --partuuid: the filesystem must have this UUID.
+                    Some(DiskId::PartUuid(_)) => {
+                        let _ = FS_UUID.set(uuid);
+                    }
+                    None => disk_id = Some(DiskId::Uuid(uuid)),
+                    _ => print_usage_exit(),
+                }
             }
 
-            "--partuuid" if disk_id.is_none() => {
-                disk_id = Some(DiskId::PartUuid(
-                    match args.next().as_deref().map(Uuid::parse_str) {
-                        Some(Ok(uuid)) => uuid,
-                        Some(Err(err)) => print_err_exit(format!("invalid partuuid: {}", err)),
-                        None => print_err_exit("no partuuid provided"),
-                    },
-                ));
-            }
+            // An empty value (an unset $REDOXFS_PARTUUID in the init unit) is ignored, so the
+            // same unit works with and without a partition GUID from the bootloader.
+            "--partuuid" if disk_id.is_none() => match args.next().as_deref() {
+                Some("") => {}
+                Some(value) => match Uuid::parse_str(value) {
+                    Ok(uuid) => disk_id = Some(DiskId::PartUuid(uuid)),
+                    Err(err) => print_err_exit(format!("invalid partuuid: {}", err)),
+                },
+                None => print_err_exit("no partuuid provided"),
+            },
 
             "--fs-uuid" => match args.next().as_deref().map(Uuid::parse_str) {
                 Some(Ok(uuid)) => {
