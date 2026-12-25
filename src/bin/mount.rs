@@ -532,9 +532,25 @@ fn main() {
         }
     }
 
-    let Some(disk_id) = disk_id else {
+    let Some(mut disk_id) = disk_id else {
         print_err_exit("no disk provided");
     };
+
+    // REDOXFS_PARTUUID (GPT partition GUID, from the bootloader through the init unit): with
+    // `--uuid`, open only that partition and check the filesystem UUID, instead of scanning.
+    if let DiskId::Uuid(fs_uuid) = &disk_id {
+        if let Ok(value) = env::var("REDOXFS_PARTUUID") {
+            if !value.is_empty() {
+                match Uuid::parse_str(&value) {
+                    Ok(guid) => {
+                        let _ = FS_UUID.set(*fs_uuid);
+                        disk_id = DiskId::PartUuid(guid);
+                    }
+                    Err(err) => log::error!("ignoring invalid REDOXFS_PARTUUID '{}': {}", value, err),
+                }
+            }
+        }
+    }
 
     let Some(mountpoint) = mountpoint else {
         print_err_exit("no mountpoint provided");
