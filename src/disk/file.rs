@@ -51,6 +51,12 @@ impl DiskFile {
         Ok(DiskFile { file })
     }
 
+    /// Opens the device O_RDONLY: used for verification mounts that must not write.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<DiskFile> {
+        let file = OpenOptions::new().read(true).open(path).or_eio()?;
+        Ok(DiskFile { file })
+    }
+
     pub fn create(path: impl AsRef<Path>, size: u64) -> Result<DiskFile> {
         let file = OpenOptions::new()
             .read(true)

@@ -133,12 +133,54 @@ fn print_usage_exit() -> ! {
 }
 
 fn usage() {
-    eprintln!("redoxfs [--no-daemon|-d] [--uuid] [disk or uuid] [mountpoint] [block in hex]");
+    eprintln!("redoxfs [--no-daemon|-d] [--read-only] [--fs-uuid UUID] [--uuid UUID | --partuuid GPT-GUID | disk] [mountpoint] [block in hex]");
 }
 
 enum DiskId {
     Path(String),
     Uuid(Uuid),
+    /// GPT partition GUID: resolved through the hidden `partuuid/<guid>` alias of the disk
+    /// schemes, so only that one device is ever opened (no scan of the other partitions).
+    PartUuid(Uuid),
+}
+
+/// `--read-only`: devices are opened O_RDONLY and the open-time cleanup (which writes) is skipped.
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--fs-uuid`: with `--partuuid`, the filesystem found must have this UUID.
+static FS_UUID: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+
+fn read_only() -> bool {
+    READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Path of the partition with this GUID in the first disk scheme that knows it.
+#[cfg(target_os = "redox")]
+fn path_by_partuuid(guid: &Uuid) -> Option<String> {
+    use redox_path::RedoxPath;
+
+    let entries = std::fs::read_dir("/scheme").ok()?;
+    for entry in entries.flatten() {
+        let Some(scheme) = entry.path().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !RedoxPath::from_absolute(&scheme)
+            .map(|p| p.is_scheme_category("disk"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let path = format!("{}/partuuid/{}", scheme, guid.hyphenated());
+        // Only the alias is opened; it fails with ENOENT on disks that do not have the partition.
+        if std::fs::OpenOptions::new().read(true).open(&path).is_ok() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "redox"))]
+fn path_by_partuuid(_guid: &Uuid) -> Option<String> {
+    None
 }
 
 fn filesystem_by_path(
@@ -172,7 +214,18 @@ fn filesystem_by_path(
         };
 
         #[cfg(target_os = "redox")]
-        let disk: Box<dyn Disk> = match DiskFile::open(path) {
+        let disk: Box<dyn Disk> = if read_only() {
+            match DiskFile::open_read_only(path) {
+                Ok(df) => Box::new(df),
+                Err(err) => {
+                    if log_errors {
+                        log::error!("failed to open image {} read-only: {}", path, err);
+                    }
+                    break;
+                }
+            }
+        } else {
+            match DiskFile::open(path) {
             Ok(mut df) => {
                 let disk_size = df.size().unwrap_or(0);
                 match libredox::call::dup(df.file.as_raw_fd() as usize, b"uring") {
@@ -195,6 +248,7 @@ fn filesystem_by_path(
                 }
                 break;
             }
+            }
         };
         #[cfg(not(target_os = "redox"))]
         let disk: Box<dyn Disk> = match DiskFile::open(path) {
@@ -208,7 +262,7 @@ fn filesystem_by_path(
         };
 
         let disk = DiskCache::new(disk);
-        match redoxfs::FileSystem::open(disk, password_opt.as_deref(), block_opt, true) {
+        match redoxfs::FileSystem::open(disk, password_opt.as_deref(), block_opt, !read_only()) {
             Ok(filesystem) => {
                 log::debug!(
                     "opened filesystem on {} with uuid {}",
@@ -321,6 +375,32 @@ fn daemon(
 
     let filesystem_opt = match *disk_id {
         DiskId::Path(ref path) => filesystem_by_path(path, block_opt, true),
+        DiskId::PartUuid(ref guid) => {
+            // The partition appears when its driver is up (nvmed, usbscsid, ...): wait like --uuid.
+            let mut found = None;
+            for tries in 0..=60 {
+                if let Some(path) = path_by_partuuid(guid) {
+                    found = filesystem_by_path(&path, block_opt, true);
+                    break;
+                }
+                if tries == 0 {
+                    log::info!("waiting for the partition {}", guid.hyphenated());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            match (found, FS_UUID.get()) {
+                (Some((path, fs)), Some(want)) if &fs.header.uuid() != want.as_bytes() => {
+                    log::error!(
+                        "filesystem on {} has uuid {}, expected {}: not mounting",
+                        path,
+                        Uuid::from_bytes(fs.header.uuid()).hyphenated(),
+                        want.hyphenated()
+                    );
+                    None
+                }
+                (found, _) => found,
+            }
+        }
         DiskId::Uuid(ref uuid) => {
             // A root disk behind USB (xhcid + usbscsid in the initfs)
             // appears a few seconds after the initfs drivers start: keep
@@ -369,6 +449,9 @@ fn daemon(
         DiskId::Uuid(ref uuid) => {
             log::error!("not able to mount uuid {}", uuid.hyphenated());
         }
+        DiskId::PartUuid(ref guid) => {
+            log::error!("not able to mount partition {}", guid.hyphenated());
+        }
     }
 
     if let Some(ref mut write) = write {
@@ -410,6 +493,26 @@ fn main() {
                     },
                 ));
             }
+
+            "--partuuid" if disk_id.is_none() => {
+                disk_id = Some(DiskId::PartUuid(
+                    match args.next().as_deref().map(Uuid::parse_str) {
+                        Some(Ok(uuid)) => uuid,
+                        Some(Err(err)) => print_err_exit(format!("invalid partuuid: {}", err)),
+                        None => print_err_exit("no partuuid provided"),
+                    },
+                ));
+            }
+
+            "--fs-uuid" => match args.next().as_deref().map(Uuid::parse_str) {
+                Some(Ok(uuid)) => {
+                    let _ = FS_UUID.set(uuid);
+                }
+                Some(Err(err)) => print_err_exit(format!("invalid fs uuid: {}", err)),
+                None => print_err_exit("no fs uuid provided"),
+            },
+
+            "--read-only" => READ_ONLY.store(true, std::sync::atomic::Ordering::Relaxed),
 
             disk if disk_id.is_none() => disk_id = Some(DiskId::Path(disk.to_owned())),
 
