@@ -422,6 +422,13 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     Ok(node_ptr)
                 }))?;
 
+                // A new node may reuse the id of a deleted one: cached fmap ranges of the earlier node
+                // must never be reused for it (stale data, redoxfs#6). Bumping here, and not on every
+                // open, keeps the cached pages of unchanged files usable by the next open (redoxfs#9).
+                if let Some(fmap_info) = self.fmap.get_mut(&node_ptr.id()) {
+                    fmap_info.version += 1;
+                }
+
                 if dir {
                     Handle::ResourceDir((
                         DirResource::new(path.to_string(), parent_ptr_opt, node_ptr, None, uid),
@@ -445,9 +452,6 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
             if !fmap_info.in_use() {
                 // Notify filesystem of open
                 block_on(self.fs.tx(async |tx| tx.on_open_node(node_ptr)))?;
-                // Nobody uses this node: cached pages from an earlier life of this node id (the file
-                // was deleted and the id reused, or it was changed behind our back) must not be reused.
-                fmap_info.version += 1;
             }
             fmap_info.open_fds += 1;
         }
