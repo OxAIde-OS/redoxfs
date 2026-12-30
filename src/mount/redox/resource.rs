@@ -541,14 +541,17 @@ impl<D: Disk> Resource<D> for FileResource {
                 }
 
                 if cacheable && next_offset >= requested_end {
+                    // The cached pages are page-sized: never return bytes past the file's end.
+                    let file_size = block_on(tx.read_tree(self.node_ptr))?.data().size();
+                    let len = file_size.saturating_sub(offset).min(buf.len() as u64) as usize;
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             fmap_info.base.add(offset as usize),
                             buf.as_mut_ptr(),
-                            buf.len(),
+                            len,
                         );
                     }
-                    return Ok(buf.len());
+                    return Ok(len);
                 }
             }
         }
