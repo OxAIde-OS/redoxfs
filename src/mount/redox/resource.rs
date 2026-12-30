@@ -11,7 +11,7 @@ use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::error::{EBADF, EINVAL, EISDIR, ENOTDIR, EPERM, Error, Result};
 use syscall::flag::{
     F_GETFL, F_SETFL, MODE_PERM, MapFlags, O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY,
-    PROT_READ, PROT_WRITE,
+    MAP_SHARED, PROT_READ, PROT_WRITE,
 };
 use syscall::{EBADFD, ENOENT, PAGE_SIZE};
 
@@ -349,6 +349,9 @@ impl<D: Disk> Resource<D> for DirResource {
 pub struct Fmap {
     rc: usize,
     flags: MapFlags,
+    /// Some mapping of these pages is MAP_SHARED + PROT_WRITE: only then are they written back to the file
+    /// (OxAIde-OS/redoxfs#8: MAP_PRIVATE stores must never reach the file).
+    shared_write: bool,
     last_page_tail: u16,
     version: u64,
 }
@@ -393,6 +396,7 @@ impl Fmap {
         Ok(Self {
             rc: 1,
             flags,
+            shared_write: flags.contains(PROT_WRITE) && flags.contains(MAP_SHARED),
             last_page_tail: (unaligned_size % PAGE_SIZE) as u16,
             version: 0,
         })
@@ -406,12 +410,19 @@ impl Fmap {
         size: usize,
         tx: &mut Transaction<D>,
     ) -> Result<()> {
-        if self.flags & PROT_WRITE == PROT_WRITE {
+        if self.shared_write {
+            // The mapping is page-aligned and sized, the file is not: never write past the file's end, or the
+            // sync would grow it to the page size (OxAIde-OS/redoxfs#8).
+            let file_size = block_on(tx.read_tree(node_ptr))?.data().size();
+            if offset >= file_size {
+                return Ok(());
+            }
+            let len = core::cmp::min(size as u64, file_size - offset) as usize;
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             block_on(tx.write_node(
                 node_ptr,
                 offset,
-                unsafe { core::slice::from_raw_parts(base.add(offset as usize), size) },
+                unsafe { core::slice::from_raw_parts(base.add(offset as usize), len) },
                 mtime.as_secs(),
                 mtime.subsec_nanos(),
             ))?;
@@ -668,6 +679,7 @@ impl<D: Disk> Resource<D> for FileResource {
             if let (true, Some(mut fmap)) = (reusable, v_opt) {
                 fmap.rc += 1;
                 fmap.flags |= flags;
+                fmap.shared_write |= flags.contains(PROT_WRITE) && flags.contains(MAP_SHARED);
                 //FIXME: Use result?
                 let _ = fmap_info.ranges.insert(range.start, range_size, fmap);
             } else {
@@ -854,14 +866,14 @@ impl range_tree::Value for Fmap {
     type K = u64;
 
     fn try_merge_forward(self, other: &Self) -> core::result::Result<Self, Self> {
-        if self.rc == other.rc && self.flags == other.flags && self.last_page_tail == 0 {
+        if self.rc == other.rc && self.flags == other.flags && self.shared_write == other.shared_write && self.last_page_tail == 0 {
             Ok(self)
         } else {
             Err(self)
         }
     }
     fn try_merge_backwards(self, other: &Self) -> core::result::Result<Self, Self> {
-        if self.rc == other.rc && self.flags == other.flags && other.last_page_tail == 0 {
+        if self.rc == other.rc && self.flags == other.flags && self.shared_write == other.shared_write && other.last_page_tail == 0 {
             Ok(self)
         } else {
             Err(self)
@@ -878,12 +890,14 @@ impl range_tree::Value for Fmap {
             prev_range.map(|_range| Fmap {
                 rc: self.rc,
                 flags: self.flags,
+                shared_write: self.shared_write,
                 last_page_tail: 0,
                 version: self.version,
             }),
             Fmap {
                 rc: self.rc,
                 flags: self.flags,
+                shared_write: self.shared_write,
                 last_page_tail: if next_range.is_none() {
                     self.last_page_tail
                 } else {
@@ -894,6 +908,7 @@ impl range_tree::Value for Fmap {
             next_range.map(|_range| Fmap {
                 rc: self.rc,
                 flags: self.flags,
+                shared_write: self.shared_write,
                 last_page_tail: self.last_page_tail,
                 version: self.version,
             }),
